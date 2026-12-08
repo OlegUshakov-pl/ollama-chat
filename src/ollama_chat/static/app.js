@@ -2776,6 +2776,7 @@ function render() {
         `</header>` +
         main +
         `</main>` +
+        `<aside class="right-panel" aria-hidden="true"></aside>` +
         `</div>` +
         (state.openMenuId || state.modelMenuOpen || state.contextMenu ? `<div class="overlay" id="menu-overlay"></div>` : '') +
         buildContextMenuHtml() +

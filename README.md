@@ -421,8 +421,8 @@ POST /exportPdf  {"file": "daily/2026-01-15.md"} # <workspace>/memory/daily/YYYY
 ### Interface and themes
 
 The UI uses a clean, minimal style (Jan AI / Claude Code inspired): a flat white light theme with
-straight corners (`--radius: 0`) and a dark theme, a compact sidebar, a centered chat column,
-collapsible thinking and tool-call blocks, and code blocks with a copy button. Theme choice is persisted
+straight corners (`--radius: 0`) and a dark theme, a compact sidebar, a fixed 1100px chat column
+with an empty right column, collapsible thinking and tool-call blocks, and code blocks with a copy button. Theme choice is persisted
 in `localStorage` and follows `prefers-color-scheme` by default. The sidebar collapses on mobile and
 opens via the menu button.
 
