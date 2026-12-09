@@ -2787,7 +2787,11 @@ function render() {
     positionContextMenu();
     autoresizeComposer();
     enhanceCodeBlocks(document.getElementById('messages'));
-    scrollMessagesToBottom();
+    // Scrolling here would fire a scroll event and close a just-opened menu. Keep the
+    // scroll position untouched while any menu/modal is open.
+    if (!state.openMenuId && !state.contextMenu && !state.modelMenuOpen && !state.modal && !state.taskForm && !state.taskLog) {
+        scrollMessagesToBottom();
+    }
     const modalInput = document.getElementById('modal-input');
     if (modalInput) {
         modalInput.focus();
@@ -3109,10 +3113,14 @@ async function submitDelete() {
     try {
         await apiPost('deleteConversation', { id });
         state.modal = null;
+        state.openMenuId = null;
+        state.contextMenu = null;
+        // Refresh the sidebar data *before* any navigation so the deleted chat is gone
+        // from the freshly rendered list instead of reappearing until the next reload.
+        await refreshConversations();
         if (state.route.name === 'chat' && state.route.id === id) {
             window.location.hash = '#/';
         }
-        await refreshConversations();
     } catch (err) {
         state.modal.error = err.message;
         render();
@@ -3452,13 +3460,19 @@ function onRootContextMenu(event) {
     render();
 }
 
-/** Any scroll dismisses the context menu (and the inline chat menu). */
-function onScrollCloseMenu() {
-    if (state.contextMenu || state.openMenuId) {
-        state.contextMenu = null;
-        state.openMenuId = null;
-        render();
+/** A fixed-position context menu must follow the scroll; dismiss it on scroll. The inline
+ * chat menu is anchored to a row, so leave it alone (render() itself scrolls the message
+ * box and rebuilds the chat list, which would otherwise close it the instant it opens). */
+function onScrollCloseMenu(event) {
+    if (!state.contextMenu) {
+        return;
     }
+    const target = event.target;
+    if (target instanceof Element && target.closest('.messages, textarea, input, select')) {
+        return;
+    }
+    state.contextMenu = null;
+    render();
 }
 
 async function toggleModelMenu() {
