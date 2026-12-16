@@ -2254,6 +2254,37 @@ class TestAPI(unittest.TestCase):
                 self.assertEqual(json.load(config_fh), original_config)
 
 
+    def test_get_conversation_with_exchange_stats(self):
+        # An exchange's generation "stats" (token counts and tok/s) are a declared schema member -
+        # a stored chat carrying them loads and round-trips through getConversation (regression:
+        # "Unknown member conversation.exchanges.0.stats")
+        stats = {'evalCount': 112, 'promptEvalCount': 10, 'tokPerSec': 5.6}
+        original_config = {
+            'conversations': [
+                {
+                    'id': 'conv1', 'model': 'llm', 'title': 'Conversation 1',
+                    'exchanges': [{'user': 'Hello', 'model': 'Hi there', 'stats': stats}]
+                }
+            ]
+        }
+        test_files = [
+            ('ollama-chat.json', json.dumps(original_config))
+        ]
+        with create_test_files(test_files) as temp_dir:
+            config_path = os.path.join(temp_dir, 'ollama-chat.json')
+            app = OllamaChat(config_path)
+
+            status, _headers, content_bytes = app.request(
+                'GET', '/getConversation', query_string=encode_query_string({'id': 'conv1'})
+            )
+            self.assertEqual(status, '200 OK')
+            response = json.loads(content_bytes.decode('utf-8'))
+            self.assertEqual(response['conversation']['exchanges'][0]['stats'], stats)
+
+            with app.config() as config:
+                self.assertDictEqual(config, original_config)
+
+
     def test_get_conversation_success_generating(self):
         original_config = {
             'conversations': [

@@ -273,6 +273,22 @@ struct ConversationExchange
     # The email draft created by the model, awaiting the user's send confirmation
     optional EmailDraft email
 
+    # The generation statistics of the model response - token counts and tokens per second
+    optional GenerationStats stats
+
+
+# The generation statistics of a model response, as reported by the provider
+struct GenerationStats
+
+    # The number of tokens the model generated
+    optional int evalCount
+
+    # The number of prompt tokens the model processed
+    optional int promptEvalCount
+
+    # The generation speed, in tokens per second
+    optional float tokPerSec
+
 
 # A web tool call made by the model
 struct ConversationTool
