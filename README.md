@@ -30,6 +30,7 @@
 - **Profile page (`#/profile`)** — a form (name, profession, country, city, time zone, languages, interests, equipment, reply style, …) that fills `memory/USER.md`; the form can be switched to a raw **Text** mode to edit `USER.md` as markdown. `USER.md` is added to the system prompt of every message (character limit: config key `profileLimit`, default `1500`), and the current date and time (time zone from `USER.md`'s `Timezone` line, or local) are injected with it. API: `GET /getProfile`, `POST /setProfile`.
 - **Pinned chats** — right-click a chat (or use its ⋮ menu) and choose **Pin**; it moves to a separate **PINNED** section above **TASKS**, is not duplicated in **CHATS**, and stays pinned across restarts. **Unpin** returns it to the normal list. The flag is stored in `ollama-chat.json` via the new `POST /setConversationPinned` action.
 - **AI Providers (`#/settings` → AI)** — cloud providers (OpenAI, Anthropic, Google/Gemini, Mistral, Groq, DeepSeek, OpenRouter, OpenCode) plus any custom OpenAI-compatible server. Each provider has its own API key (stored AES-GCM encrypted), base URL and default model; keys are write-only and never sent to the browser. Select a provider by card, check the key, refresh the model list. Ollama remains the default provider.
+- **Per-entry actions & generation speed** — every finished entry in a chat (including task reports opened as chats) shows the same row under the answer: 🗑 delete this entry, ⬇ download this entry as Markdown, then the model's speed as `5.6 tok/s` (copy / regenerate keep working as before, regenerate on the last entry only). The Tasks page shows the same row under each task: delete the task, download the task as Markdown, and the last run's `tok/s`. The speed comes from the provider's token statistics (`src/ollama_chat/chat.py`, `src/ollama_chat/tasks.py`) — see **Entry actions and tok/s** under Usage.
 
 ## Quick start
 
@@ -95,6 +96,7 @@ ollama-chat -t askAristotle -v question "Why is the sky blue?"
 - **SVG preview** — `svg` code blocks are drawn as a picture (sanitized), Python blocks are syntax-highlighted
 - **Image viewer** — model reply images render enlarged; click opens a lightbox with the original link
 - **Rename / Delete / Download .md / Regenerate** per chat
+- **Per-entry actions** — 🗑 delete any single entry, ⬇ download any single entry as Markdown, and a `tok/s` generation-speed readout under every entry (also under each task on the Tasks page)
 - **Pin / Unpin chats** — a PINNED section in the sidebar, persisted in `ollama-chat.json`
 - Prompt commands `/file`, `/dir`, `/image`, `/url`, `/memory`, `/remember`, `/forget`, `/do`, `/?`, `/tasks`, `/task`
 - **Workspace memory** (`USER.md` + `MEMORY.md`) injected into every model turn
@@ -153,6 +155,46 @@ Markdown images in a model answer (`![alt](http…)` or `![alt](data:image/…)`
 - the overlay is appended to `document.body`, so message re-renders during polling do not close it;
 - the bar under the picture shows the image `alt` and an `Open original` link (`target="_blank"`, `rel="noopener noreferrer"`) when the source is a plain `http(s)` URL — `data:` sources get no link;
 - close with `Esc` (`onKeyDown`), a click on the backdrop or the ✕ button; navigating to another chat closes it too (`onHashChange`).
+
+### Entry actions and tok/s
+Every finished model entry in a chat ends with the same action row (the row is hidden while a
+response is generating — the conversation is busy until it finishes):
+
+- 🗑 **Delete entry** — deletes that exchange only, wherever it is in the conversation (previously
+  only the most recent exchange could be deleted). Sent as `POST /deleteConversationExchange`
+  with `{id, index}`; without `index` the action still deletes the most recent exchange, and an
+  out-of-range index leaves the conversation unchanged.
+- ⬇ **Download as Markdown** — saves just that entry as `<chat-title>-message-<n>.md` with the
+  chat title, `**Model:**`, the speed line when known, any attached file names, then the
+  `## User:` / `## Model:` sections. The chat-level **Download .md** menu item still exports the
+  whole conversation.
+- **Copy** (unchanged) and **Regenerate** on the last entry only.
+- **`N.N tok/s`** — the generation speed of that entry, e.g. 🗑 ⬇ `5.6 tok/s`; hovering it shows
+  the generated token count. The statistics are stored on the exchange in `ollama-chat.json` as
+  `stats: {evalCount, promptEvalCount?, tokPerSec}`, summed over the entry's tool rounds
+  (tool execution time itself is not counted).
+
+Where the numbers come from depends on the provider:
+
+| Provider | Token counts | Duration |
+|---|---|---|
+| Ollama (native) | `eval_count` / `prompt_eval_count` on the final chunk | Ollama's own `eval_duration` |
+| Anthropic | `output_tokens` / `input_tokens` from the stream | measured streaming time of the round |
+| Google (Gemini) | `candidatesTokenCount` / `promptTokenCount` (`usageMetadata`) | measured streaming time of the round |
+| OpenAI-compatible | `completion_tokens` / `prompt_tokens`, only when the server sends `usage` in the stream | measured streaming time of the round |
+
+No statistics are invented for providers that report none, so some entries (notably most
+OpenAI-compatible streams) show no `tok/s`. Entries created before this feature have no stored
+`stats` either — the readout appears on their replacements, not retroactively.
+
+**On the Tasks page** (`#/tasks`) each task carries the same row under its tools: 🗑 deletes the
+task (with the usual confirmation), ⬇ downloads the task as Markdown (`<task-name>.md`: model,
+schedule, last run, speed, tools, prompt, last error, plus the latest run's report when a task
+conversation for it is known), and `tok/s` shows the last run's speed. A run's statistics are kept
+in `tasks.json` as `lastTokPerSec` / `lastEvalCount` / `lastPromptEvalCount` and returned by
+`GET /getTasks` as `lastTokPerSec` / `lastEvalCount` when recorded. The report conversation a
+finished run publishes to the sidebar carries the same `stats` on its single exchange, so its
+chat row shows the run's `tok/s` too.
 
 ### Pinned chats
 Right-click a chat in the sidebar to open its context menu and choose **Pin** (or **Unpin**). The same item is available in the chat's ⋮ menu. Pinned chats appear in a **PINNED** section above **TASKS**, in the same newest-first order; they are removed from **CHATS** while pinned. The menu closes on an outside click, `Esc` or scroll, and stays inside the window. Clicking a pinned chat opens it exactly like any other chat. The flag is sent to `POST /setConversationPinned` (`{id, pinned}`) and saved in `ollama-chat.json`, so it survives an application restart; old configs without the field are read as unpinned.
@@ -341,15 +383,18 @@ error in `lastError`. Errors never crash the scheduler — they are logged to
 
 Tasks are stored in `<workspace>/tasks.json` — each task has `id` (unique, derived from the name),
 `name`, `time` (`HH:MM`), `days` (ISO weekdays `1=Mon`…`7=Sun`), `prompt`, `model`, `num_ctx`,
-`tools`, `enabled`, `dest`, plus the `lastRun`/`lastError` maintenance fields. Tasks created before
-the `enabled` field (or without it) are enabled.
+`tools`, `enabled`, `dest`, plus the `lastRun`/`lastError` maintenance fields and the last run's
+generation statistics (`lastTokPerSec` / `lastEvalCount` / `lastPromptEvalCount`, `null` when the
+provider reported none). Tasks created before the `enabled` field (or without it) are enabled.
 
 ### Tasks page
 The Tasks page (`#/tasks`, link `Tasks` in the sidebar) manages `tasks.json` directly:
 
 - **list** — every task with its enable-toggle (`enabled` on/off, a disabled task never runs and is
   skipped by the scheduler), schedule (`HH:MM · days`), model, tools, last run time and last error;
-  the list refreshes every 4 seconds while the page is open;
+  the list refreshes every 4 seconds while the page is open. Under each task its entry row shows
+  🗑 delete, ⬇ download the task as Markdown and the last run's `tok/s` (see **Entry actions and
+  tok/s** above);
 - **New task / Edit** — a form with name, run time, run days (Mon–Sun toggles), prompt text, model
   picker, `num_ctx` (empty = default) and allowed tools. `send_email` is **opt-in** (unchecked by
   default): a task sending e-mail has no confirmation step, so it only works when the task's tools
@@ -454,7 +499,7 @@ nano $HOME/.local/share/applications/ollama-chat.desktop
 
 [Ollama Chat File Format](https://craigahobbs.github.io/ollama-chat/api.html#var.vName='OllamaChatConfig')
 [Ollama Chat API](https://craigahobbs.github.io/ollama-chat/api.html)
-Schema: `src/ollama_chat/static/ollamaChat.smd` — fork adds `think`/`files`/`search` to `StartConversation`/`ReplyConversation`/`StartTemplate`, `tools` to `ConversationExchange`, `pinned` to `ConversationInfo` and the `setConversationPinned` endpoint, `tasks`/`TaskInfo` to `getConversations`, `workspace`/`memoryLimit`/`tasksCatchUp` to `OllamaChatConfig` plus the `setWorkspace` endpoint, and the `exportPdf` endpoint. The Settings/Tasks pages add the `getSettings`, `setEmailSettings`, `testEmailConnection`, `getTasks`, `setTask`, `deleteTask`, `runTask` and `getTaskLog` endpoints with the `TaskDetails`/`TaskInput`/`TaskLog`/`EmailSettings`/`SettingsInfo` types. Auto memory adds `autoMemory`/`memoryModel`/`memoryEvery`/`memoryMinChars`/`memoryMaxPending` to `OllamaChatConfig`, the `MemoryProposal`/`MemorySettings` types and the `getMemoryProposals`, `resolveMemoryProposal`, `resolveAllMemoryProposals`, `extractMemory` and `setMemorySettings` endpoints.
+Schema: `src/ollama_chat/static/ollamaChat.smd` — fork adds `think`/`files`/`search` to `StartConversation`/`ReplyConversation`/`StartTemplate`, `tools` to `ConversationExchange`, `pinned` to `ConversationInfo` and the `setConversationPinned` endpoint, `tasks`/`TaskInfo` to `getConversations`, `workspace`/`memoryLimit`/`tasksCatchUp` to `OllamaChatConfig` plus the `setWorkspace` endpoint, and the `exportPdf` endpoint. The Settings/Tasks pages add the `getSettings`, `setEmailSettings`, `testEmailConnection`, `getTasks`, `setTask`, `deleteTask`, `runTask` and `getTaskLog` endpoints with the `TaskDetails`/`TaskInput`/`TaskLog`/`EmailSettings`/`SettingsInfo` types. Auto memory adds `autoMemory`/`memoryModel`/`memoryEvery`/`memoryMinChars`/`memoryMaxPending` to `OllamaChatConfig`, the `MemoryProposal`/`MemorySettings` types and the `getMemoryProposals`, `resolveMemoryProposal`, `resolveAllMemoryProposals`, `extractMemory` and `setMemorySettings` endpoints. Per-entry actions add the optional `index` input to `deleteConversationExchange` (delete any exchange, not just the most recent) and the optional `lastTokPerSec`/`lastEvalCount` fields to `TaskDetails`.
 
 ## Development
 
