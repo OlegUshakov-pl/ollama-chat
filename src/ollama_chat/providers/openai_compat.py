@@ -85,11 +85,17 @@ class OpenAICompatProvider(HTTPProvider):
             # stream in argument pieces, so they are accumulated and yielded once complete.
             tool_call_states = {}
             done = False
+            chunk_stats = {}
             for event in iter_sse_json(response):
                 if not isinstance(event, dict):
                     continue
                 if 'error' in event:
                     raise ProviderError('ProviderError', _error_text(event['error']))
+                usage = event.get('usage')
+                if isinstance(usage, dict):
+                    chunk_stats = _usage_stats( \
+                        usage.get('prompt_tokens'), usage.get('completion_tokens') \
+                    ) or chunk_stats
                 choice = (event.get('choices') or [{}])[0] if isinstance(event.get('choices'), list) else {}
                 delta = choice.get('delta') or {}
                 message = {}
@@ -108,10 +114,13 @@ class OpenAICompatProvider(HTTPProvider):
             # requested any
             tool_calls = _finalize_tool_calls(tool_call_states)
             if done or tool_calls:
-                yield { \
+                final_chunk = { \
                     'message': {'tool_calls': tool_calls} if tool_calls else {}, \
                     'done': True \
                 }
+                if chunk_stats:
+                    final_chunk['stats'] = chunk_stats
+                yield final_chunk
         finally:
             response.close()
 
@@ -194,6 +203,16 @@ def _image_mime_type(image_data):
     except (ValueError, TypeError):
         return 'image/png'
     return 'image/jpeg' if first_bytes[:2] == b'\xff\xd8' else 'image/png'
+
+
+# The internal-format token-count stats from a prompt/output token pair - {} when neither is known
+def _usage_stats(prompt_tokens, output_tokens):
+    stats = {}
+    if isinstance(prompt_tokens, int) and prompt_tokens > 0:
+        stats['promptEvalCount'] = prompt_tokens
+    if isinstance(output_tokens, int) and output_tokens > 0:
+        stats['evalCount'] = output_tokens
+    return stats
 
 
 # Merge a stream of OpenAI tool-call deltas into "tool_call_states" - a dict of stream index to

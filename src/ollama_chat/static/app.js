@@ -54,6 +54,8 @@ const STRINGS = {
     copiedLabel: 'Copied',
     regenerateLabel: 'Regenerate',
     deleteResponseLabel: 'Delete response',
+    deleteEntryLabel: 'Delete entry',
+    downloadEntryLabel: 'Download as Markdown',
     codeLabel: 'code',
     svgPreviewLabel: 'SVG preview',
     imageViewerLabel: 'Image viewer',
@@ -555,6 +557,45 @@ function buildMarkdownExport(conversation) {
         parts.push(exchange.user, '', '## Model:', '', exchange.model);
     }
     return parts.join('\n');
+}
+
+/** Markdown export body for a single exchange: "# <title>", "**Model:** <model>", then the
+ * "## User:"/"## Model:" sections (and the speed when the exchange recorded one). */
+function buildExchangeMarkdownExport(conversation, exchange) {
+    const parts = [`# ${conversation.title}`, '', `**Model:** ${conversation.model}`];
+    const tokPerSec = exchangeTokPerSec(exchange);
+    if (tokPerSec !== null) {
+        parts.push(`**Speed:** ${tokPerSec.toFixed(1)} tok/s`);
+    }
+    parts.push('', '## User:', '');
+    const files = exchange.files || [];
+    if (files.length) {
+        parts.push(`**Files:** ${files.map((file) => file.name).join(', ')}`, '');
+    }
+    parts.push(exchange.user || '', '', '## Model:', '', exchange.model || '');
+    return parts.join('\n');
+}
+
+/** The generation speed (tokens/second) recorded on an exchange or task, or null when unknown. */
+function exchangeTokPerSec(source) {
+    if (!source) {
+        return null;
+    }
+    const stats = source.stats || {};
+    const value = source.lastTokPerSec ?? source.tokPerSec ?? stats.tokPerSec;
+    const num = Number(value);
+    return Number.isFinite(num) && num > 0 ? num : null;
+}
+
+/** The "5.6 tok/s" span shown under an entry, or '' when its speed is unknown. */
+function tokPerSecHtml(source) {
+    const tokPerSec = exchangeTokPerSec(source);
+    if (tokPerSec === null) {
+        return '';
+    }
+    const evalCount = source && (source.lastEvalCount || (source.stats && source.stats.evalCount));
+    const title = evalCount ? `${evalCount} tokens` : 'tok/s';
+    return `<span class="tok-rate" title="${escapeHtml(title)}">${escapeHtml(`${tokPerSec.toFixed(1)} tok/s`)}</span>`;
 }
 
 function downloadFile(filename, text) {
@@ -1498,16 +1539,23 @@ function renderEmailDraft(email, ix) {
         `</div></div>`;
 }
 
-function renderActions(ix, isLast, generating) {
-    let html = `<div class="msg-actions">` +
-        `<button type="button" class="action-btn" data-action="copy" data-ix="${ix}" ` +
+function renderActions(ix, isLast, generating, exchange) {
+    let html = `<div class="msg-actions">`;
+    // Every finished entry carries the same row: delete it, download it as Markdown (while a
+    // response is generating the conversation is busy, so the row is hidden until it finishes)
+    if (!generating) {
+        html += `<button type="button" class="action-btn" data-action="delete-exchange" data-ix="${ix}" ` +
+            `title="${escapeHtml(STRINGS.deleteEntryLabel)}" aria-label="${escapeHtml(STRINGS.deleteEntryLabel)}">${ICONS.trash}</button>` +
+            `<button type="button" class="action-btn" data-action="download-exchange" data-ix="${ix}" ` +
+            `title="${escapeHtml(STRINGS.downloadEntryLabel)}" aria-label="${escapeHtml(STRINGS.downloadEntryLabel)}">${ICONS.download}</button>`;
+    }
+    html += `<button type="button" class="action-btn" data-action="copy" data-ix="${ix}" ` +
         `title="${escapeHtml(STRINGS.copyLabel)}" aria-label="${escapeHtml(STRINGS.copyLabel)}">${ICONS.copy}</button>`;
     if (isLast && !generating) {
         html += `<button type="button" class="action-btn" data-action="regenerate" ` +
-            `title="${escapeHtml(STRINGS.regenerateLabel)}" aria-label="${escapeHtml(STRINGS.regenerateLabel)}">${ICONS.refresh}</button>` +
-            `<button type="button" class="action-btn" data-action="delete-exchange" ` +
-            `title="${escapeHtml(STRINGS.deleteResponseLabel)}" aria-label="${escapeHtml(STRINGS.deleteResponseLabel)}">${ICONS.trash}</button>`;
+            `title="${escapeHtml(STRINGS.regenerateLabel)}" aria-label="${escapeHtml(STRINGS.regenerateLabel)}">${ICONS.refresh}</button>`;
     }
+    html += tokPerSecHtml(exchange);
     return `${html}</div>`;
 }
 
@@ -1538,7 +1586,7 @@ function renderExchange(exchange, ix, isLast, generating) {
     }
     if (exchange.model) {
         html += `<div class="msg msg-model"><div class="md">${renderMarkdown(exchange.model)}</div>` +
-            renderActions(ix, isLast, generating) + `</div>`;
+            renderActions(ix, isLast, generating, exchange) + `</div>`;
     } else if (generating && isLast) {
         html += `<div class="msg msg-model"><span class="typing" aria-label="${escapeHtml(STRINGS.generating)}">…</span></div>`;
     }
@@ -1861,12 +1909,13 @@ async function regenerateLastExchange() {
     }
 }
 
-async function deleteLastExchange() {
+/** Delete the exchange at index "ix" (its trash icon under the entry). */
+async function deleteExchange(ix) {
     if (state.route.name !== 'chat') {
         return;
     }
     try {
-        await apiPost('deleteConversationExchange', { id: state.route.id });
+        await apiPost('deleteConversationExchange', { id: state.route.id, index: ix });
         state.thinkingOpen = {};
         state.toolsOpen = {};
         await loadConversation(state.route.id);
@@ -1874,6 +1923,56 @@ async function deleteLastExchange() {
         state.error = `${STRINGS.errorBannerPrefix}${err.message}`;
         render();
     }
+}
+
+/** Download one exchange (its download icon under the entry) as a Markdown file. */
+function downloadExchange(ix) {
+    const conv = state.current && state.current.conversation;
+    const exchange = conv && (conv.exchanges || [])[ix];
+    if (!exchange) {
+        return;
+    }
+    const base = buildMarkdownFilename(conv.title).replace(/\.md$/, '');
+    downloadFile(`${base}-message-${ix + 1}.md`, buildExchangeMarkdownExport(conv, exchange));
+}
+
+/** Download a scheduled task (its download icon under the task entry) as Markdown - the task's
+ * details and prompt, plus its latest run's report when a task conversation for it is known. */
+async function downloadTask(taskId) {
+    const task = (state.tasksPage.items || []).find((item) => item.id === taskId);
+    if (!task) {
+        return;
+    }
+    const parts = [`# ${task.name}`, '', `**Model:** ${task.model || ''}`,
+        `**Schedule:** ${task.time || ''} · ${taskDaysText(task.days)}`];
+    if (task.lastRun) {
+        parts.push(`**Last run:** ${task.lastRun}`);
+    }
+    const tokPerSec = exchangeTokPerSec(task);
+    if (tokPerSec !== null) {
+        parts.push(`**Speed:** ${tokPerSec.toFixed(1)} tok/s`);
+    }
+    if ((task.tools || []).length) {
+        parts.push(`**Tools:** ${task.tools.join(', ')}`);
+    }
+    parts.push('', '## Prompt', '', task.prompt || '');
+    if (task.lastError) {
+        parts.push('', '## Last error', '', task.lastError);
+    }
+    try {
+        const conv = (state.conversations || []).find((item) => item.taskId === taskId);
+        if (conv) {
+            const data = await apiGet('getConversation', `id=${encodeURIComponent(conv.id)}`);
+            const exchanges = (data.conversation && data.conversation.exchanges) || [];
+            const report = exchanges.length ? exchanges[exchanges.length - 1].model : '';
+            if (report) {
+                parts.push('', '## Report', '', report);
+            }
+        }
+    } catch (err) {
+        // The task details alone are still a useful download - the report is best effort
+    }
+    downloadFile(buildMarkdownFilename(task.name), parts.join('\n'));
 }
 
 /* ---------- Settings & tasks page builders ---------- */
@@ -2215,6 +2314,13 @@ function buildTasksListHtml() {
             (item.running ? `<span class="task-running">${escapeHtml(STRINGS.taskRunning)}</span>` : '') +
             `</div>` +
             `<div class="task-tools">${(item.tools || []).map((tool) => `<span class="tool-tag">${escapeHtml(tool)}</span>`).join('')}</div>` +
+            `<div class="msg-actions task-entry-actions">` +
+            `<button type="button" class="action-btn" data-action="task-delete" data-id="${escapeHtml(item.id)}" ` +
+            `title="${escapeHtml(STRINGS.deleteEntryLabel)}" aria-label="${escapeHtml(STRINGS.deleteEntryLabel)}">${ICONS.trash}</button>` +
+            `<button type="button" class="action-btn" data-action="task-download" data-id="${escapeHtml(item.id)}" ` +
+            `title="${escapeHtml(STRINGS.downloadEntryLabel)}" aria-label="${escapeHtml(STRINGS.downloadEntryLabel)}">${ICONS.download}</button>` +
+            tokPerSecHtml(item) +
+            `</div>` +
             `</div>` +
             `<div class="task-actions">` +
             (item.running
@@ -3318,6 +3424,8 @@ function onRootClick(event) {
             openTaskForm((state.tasksPage.items || []).find((task) => task.id === id) || null);
         } else if (action === 'task-delete') {
             openTaskDelete(id);
+        } else if (action === 'task-download') {
+            downloadTask(id);
         } else if (action === 'task-run') {
             runTaskNow(id);
         } else if (action === 'task-stop') {
@@ -3346,7 +3454,9 @@ function onRootClick(event) {
         } else if (action === 'regenerate') {
             regenerateLastExchange();
         } else if (action === 'delete-exchange') {
-            deleteLastExchange();
+            deleteExchange(Number(actionButton.dataset.ix));
+        } else if (action === 'download-exchange') {
+            downloadExchange(Number(actionButton.dataset.ix));
         } else if (action === 'download-chat') {
             downloadCurrentChat();
         } else if (action === 'export-pdf') {

@@ -16,6 +16,7 @@ import re
 import shlex
 import sys
 import threading
+import time
 
 import urllib3
 
@@ -175,6 +176,65 @@ class _StreamTokenFilter():
         else:
             self.tail = ''
         return text
+
+
+# A generation statistic count from a streamed chunk - a positive int, or 0 for missing/invalid values
+def _stats_count(value):
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+
+
+# The generation statistics carried by one streamed chunk, normalized to
+# {'evalCount', 'promptEvalCount', 'evalDurationSec'} - None when the chunk carries none. Ollama
+# reports eval_count/eval_duration (nanoseconds) on its final chunk; the other providers forward
+# their token usage as an internal 'stats' member, and a raw 'usage' member is accepted too.
+def _chunk_generation_stats(chunk):
+    if not isinstance(chunk, dict):
+        return None
+    stats_member = chunk.get('stats') if isinstance(chunk.get('stats'), dict) else {}
+    usage = chunk.get('usage') if isinstance(chunk.get('usage'), dict) else {}
+    eval_count = _stats_count(chunk.get('eval_count', stats_member.get( \
+        'evalCount', usage.get('completion_tokens', usage.get('output_tokens')))))
+    prompt_count = _stats_count(chunk.get('prompt_eval_count', stats_member.get( \
+        'promptEvalCount', usage.get('prompt_tokens', usage.get('input_tokens')))))
+    if not eval_count and not prompt_count:
+        return None
+    duration = chunk.get('eval_duration')
+    if isinstance(duration, (int, float)) and not isinstance(duration, bool) and duration > 0:
+        duration_sec = duration / 1e9 # Ollama reports nanoseconds
+    else:
+        duration_member = stats_member.get('evalDurationSec')
+        duration_sec = duration_member if isinstance(duration_member, (int, float)) \
+            and not isinstance(duration_member, bool) and duration_member > 0 else None
+    return {'evalCount': eval_count, 'promptEvalCount': prompt_count, 'evalDurationSec': duration_sec}
+
+
+# Add one streaming round's statistics to the turn totals. The round's duration is the locally
+# measured streaming time, used only when the provider reported no generation duration of its own.
+def _accumulate_generation_stats(total, chunk_stats, round_duration_sec):
+    if not chunk_stats:
+        return
+    total['evalCount'] += chunk_stats.get('evalCount', 0)
+    total['promptEvalCount'] += chunk_stats.get('promptEvalCount', 0)
+    duration_sec = chunk_stats.get('evalDurationSec')
+    if not (isinstance(duration_sec, (int, float)) and duration_sec > 0):
+        duration_sec = round_duration_sec
+    if isinstance(duration_sec, (int, float)) and duration_sec > 0:
+        total['evalDurationSec'] += float(duration_sec)
+
+
+# The exchange statistics for the accumulated totals - {'evalCount', optional 'promptEvalCount',
+# 'tokPerSec'} - or None when no tokens were reported
+def _finalize_generation_stats(total):
+    eval_count = total.get('evalCount', 0)
+    if not eval_count:
+        return None
+    stats = {'evalCount': eval_count}
+    if total.get('promptEvalCount'):
+        stats['promptEvalCount'] = total['promptEvalCount']
+    duration_sec = total.get('evalDurationSec', 0)
+    if duration_sec > 0:
+        stats['tokPerSec'] = round(eval_count / duration_sec, 1)
+    return stats
 
 
 # The ollama chat manager class
@@ -380,6 +440,7 @@ class ChatManager():
 
                 # Stream the chat response, executing the model's tool calls until it answers
                 tool_rounds = 0
+                generation_stats = {'evalCount': 0, 'promptEvalCount': 0, 'evalDurationSec': 0.0}
                 while True:
                     # Offer the tools until the tool call limit is reached
                     request_tools = tools if tools is None or tool_rounds < chat.tool_rounds else None
@@ -392,6 +453,8 @@ class ChatManager():
                     # Stream this round's response, collecting the model's tool calls
                     round_content = ''
                     tool_calls = []
+                    round_started = time.monotonic()
+                    round_chunk_stats = None
                     content_filter = _StreamTokenFilter()
                     thinking_filter = _StreamTokenFilter()
                     for chunk in provider.chat_stream(
@@ -416,6 +479,10 @@ class ChatManager():
                                 round_content += content_text
                             if message.get('tool_calls'):
                                 tool_calls.extend(message['tool_calls'])
+                            chunk_stats = _chunk_generation_stats(chunk)
+                            if chunk_stats:
+                                round_chunk_stats = chunk_stats
+                    _accumulate_generation_stats(generation_stats, round_chunk_stats, time.monotonic() - round_started)
                     if chat.stop or not tool_calls or request_tools is None:
                         break
 
@@ -443,6 +510,14 @@ class ChatManager():
                             if 'tools' not in exchange:
                                 exchange['tools'] = []
                             exchange['tools'].extend(tool_events)
+
+                # Remember the generation statistics (token counts and tok/s) on the exchange
+                exchange_stats = _finalize_generation_stats(generation_stats)
+                if exchange_stats:
+                    with chat.app.config() as config:
+                        conversation = config_conversation(config, chat.conversation_id)
+                        if conversation is not None and conversation.get('exchanges'):
+                            conversation['exchanges'][-1]['stats'] = exchange_stats
                 if chat.stop:
                     break
 

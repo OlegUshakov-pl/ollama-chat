@@ -29,7 +29,10 @@ class ProviderError(Exception):
 # - request messages: {'role': 'user'|'assistant'|'system'|'tool', 'content': str,
 #   optional 'images': [base64 str], optional 'tool_calls': [...], optional 'tool_name': str}
 # - streamed chunks: {'message': optional {'content'?: str, 'thinking'?: str,
-#   'tool_calls'?: [...]}, optional 'done': bool}
+#   'tool_calls'?: [...]}, optional 'done': bool, optional 'stats': {'evalCount'?: int,
+#   'promptEvalCount'?: int} - the token counts of the finished round, on its final chunk.
+#   Ollama's own chunks instead carry 'eval_count'/'eval_duration'/'prompt_eval_count' at the
+#   top level, which the chat code reads directly.}
 class Provider:
     __slots__ = ('pool_manager', 'config', 'crypto')
 

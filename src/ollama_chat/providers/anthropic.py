@@ -92,13 +92,19 @@ class AnthropicProvider(HTTPProvider):
             # inputs stream in JSON pieces, so they are accumulated and yielded once complete.
             tool_call_states = {}
             done = False
+            usage_prompt = None
+            usage_output = None
             for event in iter_sse_json(response):
                 if not isinstance(event, dict):
                     continue
                 event_type = event.get('type')
                 if event_type == 'error':
                     raise ProviderError('ProviderError', _error_text(event.get('error')))
-                if event_type == 'content_block_start':
+                if event_type == 'message_start':
+                    usage = (event.get('message') or {}).get('usage') or {}
+                    if isinstance(usage.get('input_tokens'), int):
+                        usage_prompt = usage['input_tokens']
+                elif event_type == 'content_block_start':
                     block = event.get('content_block') or {}
                     if block.get('type') == 'tool_use':
                         index = event.get('index') or 0
@@ -121,6 +127,9 @@ class AnthropicProvider(HTTPProvider):
                         call_state = tool_call_states.setdefault(index, {'id': '', 'name': '', 'arguments': ''})
                         call_state['arguments'] += delta.get('partial_json') or ''
                 elif event_type == 'message_delta':
+                    usage = event.get('usage') or {}
+                    if isinstance(usage.get('output_tokens'), int):
+                        usage_output = usage['output_tokens']
                     if (event.get('delta') or {}).get('stop_reason') is not None:
                         done = True
                 elif event_type == 'message_stop':
@@ -130,10 +139,14 @@ class AnthropicProvider(HTTPProvider):
             # model requested any
             tool_calls = _finalize_tool_calls(tool_call_states)
             if done or tool_calls:
-                yield {
+                final_chunk = {
                     'message': {'tool_calls': tool_calls} if tool_calls else {},
                     'done': True
                 }
+                chunk_stats = _usage_stats(usage_prompt, usage_output)
+                if chunk_stats:
+                    final_chunk['stats'] = chunk_stats
+                yield final_chunk
         finally:
             response.close()
 
@@ -224,6 +237,16 @@ def _image_mime_type(image_data):
     except (ValueError, TypeError):
         return 'image/png'
     return 'image/jpeg' if first_bytes[:2] == b'\xff\xd8' else 'image/png'
+
+
+# The internal-format token-count stats from a prompt/output token pair - {} when neither is known
+def _usage_stats(prompt_tokens, output_tokens):
+    stats = {}
+    if isinstance(prompt_tokens, int) and prompt_tokens > 0:
+        stats['promptEvalCount'] = prompt_tokens
+    if isinstance(output_tokens, int) and output_tokens > 0:
+        stats['evalCount'] = output_tokens
+    return stats
 
 
 # Finalize the streamed tool calls into internal-format tool calls ({'function': {'name',

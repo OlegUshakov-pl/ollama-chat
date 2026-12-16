@@ -52,6 +52,12 @@ struct TaskInfo
     # The task's last error message, or null
     optional string lastError
 
+    # The task's last run generation speed, in tokens per second, or null
+    optional float lastTokPerSec
+
+    # The task's last run generated token count, or null
+    optional int lastEvalCount
+
     # If true, the task is running now
     optional bool running
 
@@ -1238,7 +1244,8 @@ action deleteConversation
         UnknownConversationID
 
 
-# Delete the most recent exchange of a conversation
+# Delete an exchange of a conversation - the exchange at the given index, or the most recent
+# exchange when no index is given
 action deleteConversationExchange
     urls
         POST
@@ -1246,6 +1253,9 @@ action deleteConversationExchange
     input
         # The conversation identifier
         string id
+
+        # The index of the exchange to delete
+        optional int index
 
     errors
         ConversationBusy

@@ -117,7 +117,7 @@ class TestChatStream(unittest.TestCase):
         self.assertEqual(chunks, [
             {'message': {'content': 'Hello'}},
             {'message': {'content': ' world'}},
-            {'message': {}, 'done': True}
+            {'message': {}, 'done': True, 'stats': {'promptEvalCount': 5, 'evalCount': 3}}
         ])
         request = pool_manager.request.call_args
         self.assertEqual(request.args[1], 'https://api.anthropic.com/v1/messages')

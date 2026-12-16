@@ -492,6 +492,10 @@ def _task_details(task, running=False):
         details['lastRun'] = task['lastRun']
     if task.get('lastError'):
         details['lastError'] = task['lastError']
+    if isinstance(task.get('lastTokPerSec'), (int, float)) and not isinstance(task.get('lastTokPerSec'), bool):
+        details['lastTokPerSec'] = float(task['lastTokPerSec'])
+    if isinstance(task.get('lastEvalCount'), int) and not isinstance(task.get('lastEvalCount'), bool):
+        details['lastEvalCount'] = task['lastEvalCount']
     if task.get('num_ctx'):
         details['numCtx'] = task['num_ctx']
     if task.get('tool_rounds'):
@@ -993,9 +997,13 @@ def delete_conversation_exchange(ctx, req):
         if id_ in ctx.app.chats:
             raise chisel.ActionError('ConversationBusy')
 
-        # Delete the most recent exchange
+        # Delete the exchange at the requested index (the most recent exchange when no index is
+        # given); an out-of-range index leaves the conversation unchanged
         exchanges = conversation['exchanges']
-        if len(exchanges):
+        ix = req.get('index')
+        if isinstance(ix, int) and not isinstance(ix, bool) and 0 <= ix < len(exchanges):
+            del exchanges[ix]
+        elif ix is None and len(exchanges):
             del exchanges[-1]
 
 

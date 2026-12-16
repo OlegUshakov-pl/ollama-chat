@@ -214,6 +214,49 @@ class TestChatManager(unittest.TestCase):
                 self.assertEqual(without_typed(json.load(config_fh)), expected_config)
 
 
+    def test_chat_fn_records_generation_stats(self):
+        # Ollama's final chunk carries eval_count/eval_duration - the exchange records the token
+        # counts and the derived tok/s (112 tokens in 20s = 5.6 tok/s)
+        test_files = [
+            ('ollama-chat.json', json.dumps({
+                'conversations': [
+                    {'id': 'conv1', 'model': 'llm', 'title': 'Conversation 1', 'exchanges': []}
+                ]
+            }))
+        ]
+        with create_test_files(test_files) as temp_dir, \
+             unittest.mock.patch('threading.Thread'), \
+             unittest.mock.patch('urllib3.PoolManager') as mock_pool_manager:
+            mock_show_response = unittest.mock.Mock(spec=urllib3.response.HTTPResponse)
+            mock_show_response.status = 200
+            mock_show_response.json.return_value = {'capabilities': []}
+            mock_chat_response = unittest.mock.Mock(spec=urllib3.response.HTTPResponse)
+            mock_chat_response.status = 200
+            mock_chat_response.read_chunked.return_value = [
+                json.dumps({'message': {'content': 'Hi there!'}}).encode('utf-8'),
+                json.dumps({
+                    'message': {'content': ''}, 'done': True,
+                    'prompt_eval_count': 10, 'eval_count': 112, 'eval_duration': 20000000000
+                }).encode('utf-8')
+            ]
+            mock_pool_manager_instance = mock_pool_manager.return_value
+            mock_pool_manager_instance.request.side_effect = [mock_show_response, mock_chat_response]
+
+            config_path = os.path.join(temp_dir, 'ollama-chat.json')
+            app = OllamaChat(config_path)
+            chat_manager = ChatManager(app, 'conv1', ['Hello'])
+            app.chats['conv1'] = chat_manager
+            ChatManager.chat_thread_fn(chat_manager)
+
+            with app.config() as config:
+                exchange = config['conversations'][0]['exchanges'][0]
+            self.assertEqual(exchange['model'], 'Hi there!')
+            self.assertEqual(
+                exchange['stats'],
+                {'evalCount': 112, 'promptEvalCount': 10, 'tokPerSec': 5.6}
+            )
+
+
     def test_chat_fn_memory(self):
         test_files = [
             ('ollama-chat.json', json.dumps({

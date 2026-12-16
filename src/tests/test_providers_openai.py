@@ -154,6 +154,18 @@ class TestChatStream(unittest.TestCase):
         self.assertNotIn('tools', body)
 
 
+    def test_usage_stats(self):
+        # A usage event (sent by servers honoring stream_options.include_usage) is forwarded as
+        # token-count stats on the final chunk
+        provider, pool_manager = make_provider()
+        pool_manager.request.return_value = make_sse_response([
+            {'choices': [{'delta': {'content': 'Hello'}, 'finish_reason': 'stop'}]},
+            {'choices': [], 'usage': {'prompt_tokens': 7, 'completion_tokens': 3}}
+        ])
+        chunks = list(provider.chat_stream('gpt-4o', [{'role': 'user', 'content': 'Hi'}]))
+        self.assertEqual(chunks[-1], {'message': {}, 'done': True, 'stats': {'promptEvalCount': 7, 'evalCount': 3}})
+
+
     def test_tool_call_deltas(self):
         provider, pool_manager = make_provider()
         pool_manager.request.return_value = make_sse_response([

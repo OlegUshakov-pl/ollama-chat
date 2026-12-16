@@ -325,6 +325,47 @@ class TestRunStoredTask(unittest.TestCase):
                 self.assertIn('OK task "briefing"', log_fh.read())
 
 
+    def test_run_stored_task_records_stats(self):
+        # The final Ollama chunk's eval_count/eval_duration become the task's last-run tok/s
+        # (112 tokens in 20s = 5.6 tok/s), recorded in tasks.json for the tasks page
+        with create_test_files([]) as temp_dir:
+            save_tasks(temp_dir, [TEST_TASK])
+            now = datetime.datetime(2026, 2, 3, 9, 30)
+            rounds = [[
+                {'message': {'content': 'The report.'}},
+                {
+                    'message': {'content': ''}, 'done': True,
+                    'prompt_eval_count': 10, 'eval_count': 112, 'eval_duration': 20000000000
+                }
+            ]]
+            with mock_ollama(rounds, capabilities=['tools']):
+                report = run_stored_task(temp_dir, unittest.mock.sentinel.pool, 'briefing', now=now)
+            self.assertEqual(report, 'The report.')
+            task = load_tasks(temp_dir)[0]
+            self.assertEqual(task['lastTokPerSec'], 5.6)
+            self.assertEqual(task['lastEvalCount'], 112)
+            self.assertEqual(task['lastPromptEvalCount'], 10)
+
+
+    def test_run_task_by_id_records_stats_on_exchange(self):
+        # The task conversation's exchange carries the run's stats, so the chat row under the
+        # task's report entry can show its tok/s
+        with create_test_files([]) as temp_dir:
+            save_tasks(temp_dir, [TEST_TASK])
+            app = TestApp({'conversations': [], 'workspace': temp_dir})
+            task_manager = make_task_manager(app)
+            now = datetime.datetime(2026, 2, 3, 9, 30)
+            rounds = [[
+                {'message': {'content': 'The report.'}},
+                {'message': {'content': ''}, 'done': True, 'eval_count': 112, 'eval_duration': 20000000000}
+            ]]
+            with mock_ollama(rounds, capabilities=['tools']):
+                report = task_manager.run_task_by_id('briefing', now=now)
+            self.assertEqual(report, 'The report.')
+            exchange = app.config_dict['conversations'][0]['exchanges'][0]
+            self.assertEqual(exchange['stats'], {'evalCount': 112, 'tokPerSec': 5.6})
+
+
     def test_run_stored_task_failure(self):
         with create_test_files([]) as temp_dir:
             save_tasks(temp_dir, [TEST_TASK])

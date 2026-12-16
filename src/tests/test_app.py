@@ -768,6 +768,32 @@ class TestAPI(unittest.TestCase):
             self.assertNotIn('running', response['tasks'][0])
 
 
+    def test_get_tasks_reports_last_run_stats(self):
+        # A task's recorded last-run speed/token count rides along in getTasks for the tasks page
+        with create_test_files([]) as temp_dir, \
+             unittest.mock.patch.dict(os.environ, {'OLLAMA_CHAT_WORKSPACE': temp_dir}):
+            config_path = os.path.join(temp_dir, 'ollama-chat.json')
+            app = OllamaChat(config_path)
+            app.request( \
+                'POST', '/setTask', \
+                wsgi_input=json.dumps({ \
+                    'name': 'T', 'time': '09:00', 'days': [1], 'model': 'llm', 'prompt': 'p', 'tools': [] \
+                }).encode('utf-8') \
+            )
+            from ollama_chat.tasks import save_tasks  # pylint: disable=import-outside-toplevel
+            with open(os.path.join(temp_dir, 'tasks.json'), encoding='utf-8') as tasks_fh:
+                tasks = json.load(tasks_fh)
+            tasks[0]['lastTokPerSec'] = 5.6
+            tasks[0]['lastEvalCount'] = 112
+            save_tasks(temp_dir, tasks)
+
+            status, _headers, content_bytes = app.request('GET', '/getTasks')
+            self.assertEqual(status, '200 OK')
+            task = json.loads(content_bytes.decode('utf-8'))['tasks'][0]
+            self.assertEqual(task['lastTokPerSec'], 5.6)
+            self.assertEqual(task['lastEvalCount'], 112)
+
+
     def test_run_task(self):
         with create_test_files([]) as temp_dir, \
              unittest.mock.patch.dict(os.environ, {'OLLAMA_CHAT_WORKSPACE': temp_dir}):
@@ -3145,6 +3171,49 @@ class TestAPI(unittest.TestCase):
             # Verify the config file
             with open(config_path, 'r', encoding='utf-8') as config_fh:
                 self.assertEqual(json.load(config_fh), expected_config)
+
+
+    def test_delete_conversation_exchange_by_index(self):
+        # The "index" input deletes that exchange (the trash icon under any entry, not just the
+        # last one); an out-of-range index leaves the conversation unchanged
+        test_files = [
+            ('ollama-chat.json', json.dumps({
+                'conversations': [
+                    {
+                        'id': 'conv1',
+                        'model': 'llm',
+                        'title': 'Conversation 1',
+                        'exchanges': [
+                            {'user': 'Hello', 'model': 'Hi there'},
+                            {'user': 'How are you?', 'model': 'Good'},
+                            {'user': 'Bye', 'model': 'See you'}
+                        ]
+                    }
+                ]
+            }))
+        ]
+        with create_test_files(test_files) as temp_dir:
+            config_path = os.path.join(temp_dir, 'ollama-chat.json')
+            app = OllamaChat(config_path)
+
+            status, _headers, _content = app.request(
+                'POST', '/deleteConversationExchange',
+                wsgi_input=json.dumps({'id': 'conv1', 'index': 99}).encode('utf-8')
+            )
+            self.assertEqual(status, '200 OK')
+            with app.config() as config:
+                self.assertEqual(len(config['conversations'][0]['exchanges']), 3)
+
+            status, _headers, _content = app.request(
+                'POST', '/deleteConversationExchange',
+                wsgi_input=json.dumps({'id': 'conv1', 'index': 0}).encode('utf-8')
+            )
+            self.assertEqual(status, '200 OK')
+            with app.config() as config:
+                self.assertEqual(
+                    config['conversations'][0]['exchanges'],
+                    [{'user': 'How are you?', 'model': 'Good'}, {'user': 'Bye', 'model': 'See you'}]
+                )
 
 
     def test_delete_conversation_exchange_unknown_id(self):

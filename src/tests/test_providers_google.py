@@ -117,6 +117,19 @@ class TestChatStream(unittest.TestCase):
         self.assertNotIn('tools', body)
 
 
+    def test_usage_stats(self):
+        # usageMetadata is forwarded as token-count stats on the final chunk
+        provider, pool_manager = make_provider()
+        pool_manager.request.return_value = make_sse_response([
+            {
+                'candidates': [{'content': {'role': 'model', 'parts': [{'text': 'Hello'}]}, 'finishReason': 'STOP'}],
+                'usageMetadata': {'promptTokenCount': 9, 'candidatesTokenCount': 4}
+            }
+        ])
+        chunks = list(provider.chat_stream('gemini-2.5-flash', [{'role': 'user', 'content': 'Hi'}]))
+        self.assertEqual(chunks[-1], {'message': {}, 'done': True, 'stats': {'promptEvalCount': 9, 'evalCount': 4}})
+
+
     def test_thinking(self):
         provider, pool_manager = make_provider()
         pool_manager.request.return_value = make_sse_response([

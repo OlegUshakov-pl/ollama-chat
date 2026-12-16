@@ -96,11 +96,17 @@ class GoogleProvider(HTTPProvider):
             # providers.
             tool_calls = []
             done = False
+            chunk_stats = {}
             for event in iter_sse_json(response):
                 if not isinstance(event, dict):
                     continue
                 if 'error' in event:
                     raise self._stream_error(event['error'], model)
+                usage_metadata = event.get('usageMetadata')
+                if isinstance(usage_metadata, dict):
+                    chunk_stats = _usage_stats( \
+                        usage_metadata.get('promptTokenCount'), usage_metadata.get('candidatesTokenCount') \
+                    ) or chunk_stats
                 for candidate in event.get('candidates') or []:
                     if not isinstance(candidate, dict):
                         continue
@@ -126,10 +132,13 @@ class GoogleProvider(HTTPProvider):
                         done = True
 
             if done or tool_calls:
-                yield {
+                final_chunk = {
                     'message': {'tool_calls': tool_calls} if tool_calls else {},
                     'done': True
                 }
+                if chunk_stats:
+                    final_chunk['stats'] = chunk_stats
+                yield final_chunk
         finally:
             response.close()
 
@@ -231,6 +240,16 @@ class GoogleProvider(HTTPProvider):
                 'parameters': function.get('parameters') or function.get('input_schema') or {}
             })
         return declarations
+
+
+# The internal-format token-count stats from a prompt/output token pair - {} when neither is known
+def _usage_stats(prompt_tokens, output_tokens):
+    stats = {}
+    if isinstance(prompt_tokens, int) and prompt_tokens > 0:
+        stats['promptEvalCount'] = prompt_tokens
+    if isinstance(output_tokens, int) and output_tokens > 0:
+        stats['evalCount'] = output_tokens
+    return stats
 
 
 # Sniff a base64 image's MIME type (JPEG starts FF D8, everything else is treated as PNG)

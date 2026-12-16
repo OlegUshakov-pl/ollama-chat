@@ -14,6 +14,7 @@ import json
 import pathlib
 import re
 import threading
+import time
 import types
 import uuid
 
@@ -38,6 +39,20 @@ def _task_web_tools():
 # Is a task enabled? (Tasks created before the enabled field, or with it unset, are enabled.)
 def task_enabled(task):
     return task.get('enabled', True)
+
+
+# A task's last-run generation statistics, as stored by run_stored_task - {'tokPerSec', ...} for
+# the exchange stats of its task conversation, or None when the last run reported none
+def task_run_stats(task):
+    tok_per_sec = task.get('lastTokPerSec')
+    if not isinstance(tok_per_sec, (int, float)) or isinstance(tok_per_sec, bool) or tok_per_sec <= 0:
+        return None
+    stats = {'tokPerSec': round(float(tok_per_sec), 1)}
+    for stored_key, stats_key in (('lastEvalCount', 'evalCount'), ('lastPromptEvalCount', 'promptEvalCount')):
+        count = task.get(stored_key)
+        if isinstance(count, int) and not isinstance(count, bool) and count > 0:
+            stats[stats_key] = count
+    return stats
 
 
 # A task's tools list, as stored in tasks.json - None means the default read-only tools
@@ -305,8 +320,11 @@ def run_stored_task(workspace, pool_manager, task_id, memory_limit=MEMORY_LIMIT_
 
     now = datetime.datetime.now() if now is None else now
     report = None
+    run_stats = {}
     try:
-        report = _run_task(pool_manager, workspace, task, memory_limit=memory_limit, now=now, stop=stop)
+        report = _run_task( \
+            pool_manager, workspace, task, memory_limit=memory_limit, now=now, stop=stop, stats_out=run_stats \
+        )
         # An empty report is treated as a failure, so the tasks page shows why nothing was written
         if not (report or '').strip():
             report = None
@@ -323,6 +341,9 @@ def run_stored_task(workspace, pool_manager, task_id, memory_limit=MEMORY_LIMIT_
         task['lastError'] = str(exc)
 
     task['lastRun'] = now.strftime('%Y-%m-%d %H:%M')
+    task['lastTokPerSec'] = run_stats.get('tokPerSec')
+    task['lastEvalCount'] = run_stats.get('evalCount')
+    task['lastPromptEvalCount'] = run_stats.get('promptEvalCount')
     save_tasks(workspace, tasks)
     return report
 
@@ -339,10 +360,12 @@ def run_task_once(pool_manager, workspace, task, memory_limit=MEMORY_LIMIT_DEFAU
         return None
 
 
-# Run a single task, raising exceptions on failure
-def _run_task(pool_manager, workspace, task, memory_limit=MEMORY_LIMIT_DEFAULT, now=None, stop=None):
+# Run a single task, raising exceptions on failure. When "stats_out" (a dict) is given, the run's
+# generation statistics ({'evalCount', 'tokPerSec', ...}) are stored into it on success.
+def _run_task(pool_manager, workspace, task, memory_limit=MEMORY_LIMIT_DEFAULT, now=None, stop=None, stats_out=None):
     # Imported inline to avoid a circular import with the chat module
-    from .chat import FINAL_ANSWER_PROMPT, _MAX_TOOL_ROUNDS, _StreamTokenFilter, _run_tool, _tool_call_arguments  # pylint: disable=import-outside-toplevel
+    from .chat import (FINAL_ANSWER_PROMPT, _MAX_TOOL_ROUNDS, _StreamTokenFilter, _accumulate_generation_stats,  # pylint: disable=import-outside-toplevel
+                       _chunk_generation_stats, _finalize_generation_stats, _run_tool, _tool_call_arguments)
 
     now = datetime.datetime.now() if now is None else now
 
@@ -366,7 +389,9 @@ def _run_task(pool_manager, workspace, task, memory_limit=MEMORY_LIMIT_DEFAULT, 
     if not model:
         raise ValueError(f'task "{task["id"]}" has no model')
 
-    provider = create_provider(provider_id, pool_manager, provider_entry, crypto=crypto)    # The messages - workspace memory context plus the task prompt
+    provider = create_provider(provider_id, pool_manager, provider_entry, crypto=crypto)
+
+    # The messages - workspace memory context plus the task prompt
     prompt = str(task.get('prompt') or '')
     messages = []
     memory_text = memory_context(workspace, prompt, memory_limit)
@@ -393,6 +418,7 @@ def _run_task(pool_manager, workspace, task, memory_limit=MEMORY_LIMIT_DEFAULT, 
     )
     tool_rounds = 0
     final_attempts = 0
+    generation_stats = {'evalCount': 0, 'promptEvalCount': 0, 'evalDurationSec': 0.0}
     # The task's tool-call round limit (default 5) - tolerate a bad stored value
     task_tool_rounds = task.get('tool_rounds')
     max_tool_rounds = task_tool_rounds if isinstance(task_tool_rounds, int) and task_tool_rounds >= 1 \
@@ -414,6 +440,8 @@ def _run_task(pool_manager, workspace, task, memory_limit=MEMORY_LIMIT_DEFAULT, 
         content_filter = _StreamTokenFilter()
         round_content = ''
         tool_calls = []
+        round_started = time.monotonic()
+        round_chunk_stats = None
         for chunk in provider.chat_stream( \
             model, messages, think=False, tools=round_tools, num_ctx=task.get('num_ctx'), \
             capabilities=capabilities \
@@ -427,8 +455,12 @@ def _run_task(pool_manager, workspace, task, memory_limit=MEMORY_LIMIT_DEFAULT, 
                 round_content += content_filter.add(message['content'])
             if message.get('tool_calls'):
                 tool_calls.extend(message['tool_calls'])
+            chunk_stats = _chunk_generation_stats(chunk)
+            if chunk_stats:
+                round_chunk_stats = chunk_stats
             if chunk.get('done'):
                 break
+        _accumulate_generation_stats(generation_stats, round_chunk_stats, time.monotonic() - round_started)
 
         # A round with the tools still offered: execute the tool calls and loop
         if round_tools is not None and tool_calls:
@@ -448,6 +480,10 @@ def _run_task(pool_manager, workspace, task, memory_limit=MEMORY_LIMIT_DEFAULT, 
         # answers with yet more phantom tool calls and no text gets one more chance to write it -
         # the FINAL_ANSWER_PROMPT message is already in the history.
         if round_content or not tool_calls or final_attempts >= 1:
+            if stats_out is not None:
+                finalized_stats = _finalize_generation_stats(generation_stats)
+                if finalized_stats:
+                    stats_out.update(finalized_stats)
             return round_content
         final_attempts += 1
 
@@ -570,7 +606,7 @@ class TaskManager():
         if report is not None:
             task = next((loaded_task for loaded_task in load_tasks(workspace) if loaded_task.get('id') == task_id), None)
             if task is not None:
-                self.add_task_conversation(task, report, now)
+                self.add_task_conversation(task, report, now, task_run_stats(task))
         return report
 
 
@@ -650,17 +686,24 @@ class TaskManager():
         ))
         # On success, publish the report as a task conversation the user can continue chatting with
         if report is not None:
-            self.add_task_conversation(task, report, now)
+            reloaded_task = next( \
+                (loaded_task for loaded_task in load_tasks(workspace) if loaded_task.get('id') == task['id']), task \
+            )
+            self.add_task_conversation(reloaded_task, report, now, task_run_stats(reloaded_task))
 
 
     # Add a "task conversation" holding a finished task run's report. The conversation appears in
     # the sidebar's Tasks section, where the user can open it and ask questions about the report.
-    def add_task_conversation(self, task, report, now):
+    # The run's generation statistics ("stats") ride along on the exchange when the task recorded any.
+    def add_task_conversation(self, task, report, now, stats=None):
+        exchange = {'user': str(task.get('prompt') or ''), 'model': report}
+        if stats:
+            exchange['stats'] = stats
         with self.app.config(save=True) as config:
             config['conversations'].insert(0, {
                 'id': str(uuid.uuid4()),
                 'model': str(task.get('model') or ''),
                 'title': f'{task.get("name") or "Task"} {now:%Y-%m-%d %H:%M}',
-                'exchanges': [{'user': str(task.get('prompt') or ''), 'model': report}],
+                'exchanges': [exchange],
                 'taskId': str(task.get('id') or '')
             })
