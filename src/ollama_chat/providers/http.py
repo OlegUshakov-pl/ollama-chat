@@ -117,10 +117,19 @@ class HTTPProvider(Provider):  # pylint: disable=abstract-method
             pass
         detail_lower = detail.lower()
         if status in (401, 403) or (status == 400 and 'api key' in detail_lower):
+            # Show only the saved key's last 4 characters (like providers' own hint displays) so a
+            # mismatched/stale copied key is recognizable without exposing the key itself.
+            saved_key_hint = ''
+            try:
+                saved_api_key = self._api_key()
+            except ProviderError:
+                saved_api_key = ''
+            if saved_api_key:
+                saved_key_hint = f' The saved key ends in {saved_api_key[-4:]} - compare it with the key set on the server.'
             raise ProviderError(
                 'InvalidApiKey',
                 f'{self.provider_name} rejected the API key (HTTP {status}). '
-                'Check the API key in settings.' + (f' - {detail}' if detail else '')
+                'Check the API key in settings.' + saved_key_hint + (f' - {detail}' if detail else '')
             )
         if status == 429:
             raise ProviderError(
