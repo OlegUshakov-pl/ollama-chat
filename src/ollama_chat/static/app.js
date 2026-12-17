@@ -119,6 +119,11 @@ const STRINGS = {
     workspaceSave: 'Save workspace',
     workspaceSaved: 'Workspace saved',
     workspaceError: 'The folder does not exist and could not be created (or is not writable).',
+    settingsOllama: 'Ollama server',
+    ollamaHostLabel: 'Ollama server URL',
+    ollamaHostHint: 'Address of the local Ollama server, e.g. http://127.0.0.1:11434 on this machine or http://192.168.1.50:11434 on another machine. On a remote machine Ollama must listen on the network (OLLAMA_HOST=0.0.0.0:11434) and the firewall must allow the port. Leave empty to use the OLLAMA_HOST environment variable or the default http://127.0.0.1:11434. Test checks the URL currently typed in the field.',
+    ollamaSaved: 'Ollama server saved',
+    ollamaSave: 'Save Ollama server',
     settingsGmail: 'Gmail (IMAP / SMTP)',
     imapHostLabel: 'IMAP server',
     imapPortLabel: 'IMAP port',
@@ -136,6 +141,9 @@ const STRINGS = {
     testing: 'Testing…',
     connectionHint: 'This checks the saved settings - save first.',
     connectionOk: 'Connection OK',
+    openaiCompatibleAdd: '+ OpenAI Compatible',
+    openaiCompatibleAdded: 'OpenAI Compatible provider added',
+    openaiCompatibleHint: 'Local OpenAI-compatible server (LM Studio, llama.cpp, vLLM or another machine). The API key is optional for local servers. Examples: http://localhost:1234/v1, http://192.168.1.50:8080/v1.',
     portHint: 'Port',
     tasksHeading: 'Tasks',
     newTask: 'New task',
@@ -324,7 +332,7 @@ const state = {
     uploading: false,
     mdViewer: null,
     workspace: null,
-    settings: { loading: false, error: null, data: null, saving: false, test: null, notice: null, savingEmail: false },
+    settings: { loading: false, error: null, data: null, saving: false, test: null, notice: null, savingEmail: false, savingOllama: false, ollamaTest: null },
     settingsTab: 'general',
     selectedProvider: null,
     providerForms: {},
@@ -665,7 +673,7 @@ async function exportCurrentChatPdf() {
 /* ---------- Settings page ---------- */
 
 async function loadSettings() {
-    state.settings = { ...state.settings, loading: true, error: null, test: null, notice: null };
+    state.settings = { ...state.settings, loading: true, error: null, test: null, ollamaTest: null, notice: null };
     state.providers = { ...state.providers, loading: true, error: null };
     render();
     try {
@@ -731,6 +739,56 @@ async function submitWorkspace() {
     } catch (err) {
         state.settings.saving = false;
         state.settings.error = err.message;
+    }
+    render();
+}
+
+/** Save the local Ollama server URL (stored as the built-in Ollama provider's baseUrl - an empty
+ * value clears it, falling back to OLLAMA_HOST or the default). Refreshes the effective host and
+ * the model list so chats, the models page and memory extraction use the new server right away. */
+async function submitOllamaSettings() {
+    const input = document.getElementById('ollama-host');
+    const host = input ? input.value.trim() : '';
+    state.settings.savingOllama = true;
+    state.settings.error = null;
+    state.settings.notice = null;
+    render();
+    try {
+        await apiPost('saveProvider', { id: 'ollama', name: 'Ollama', baseUrl: host });
+        const data = await apiGet('getSettings');
+        state.settings.data = data;
+        state.settings.notice = STRINGS.ollamaSaved;
+        state.providers.models['ollama'] = [];
+        state.models = null;
+        try {
+            const pdata = await apiGet('getProviders');
+            state.providers.list = (pdata && pdata.providers) || [];
+        } catch (e) { /* best effort */ }
+        try {
+            await loadModels();
+        } catch (e) {
+            state.models = { current: null, list: [] };
+        }
+    } catch (err) {
+        state.settings.error = err.message;
+    }
+    state.settings.savingOllama = false;
+    render();
+}
+
+/** Test the Ollama server URL currently typed in the field (without saving it). */
+async function testOllamaConnection() {
+    const input = document.getElementById('ollama-host');
+    const host = input ? input.value.trim() : '';
+    state.settings.ollamaTest = { running: true };
+    render();
+    try {
+        const body = { id: 'ollama' };
+        if (host) body.baseUrl = host;
+        const data = await apiPost('testProvider', body);
+        state.settings.ollamaTest = { running: false, ok: true, message: data.message };
+    } catch (err) {
+        state.settings.ollamaTest = { running: false, ok: false, message: err.message };
     }
     render();
 }
@@ -860,7 +918,10 @@ async function testProviderCard(id) {
     state.providers.testing[id] = true;
     render();
     try {
-        const data = await apiPost('testProvider', { id });
+        const urlInput = document.getElementById('prov-url-' + id);
+        const body = { id };
+        if (urlInput && urlInput.value.trim()) body.baseUrl = urlInput.value.trim();
+        const data = await apiPost('testProvider', body);
         state.providers.notice = (data && data.message) || 'OK';
     } catch (err) {
         state.providers.error = err.message;
@@ -871,7 +932,10 @@ async function testProviderCard(id) {
 
 async function refreshProviderModels(id) {
     try {
-        const data = await apiGet('getProviderModels', 'provider=' + encodeURIComponent(id) + '&refresh=true');
+        const urlInput = document.getElementById('prov-url-' + id);
+        const query = 'provider=' + encodeURIComponent(id) + '&refresh=true' +
+            (urlInput && urlInput.value.trim() ? '&baseUrl=' + encodeURIComponent(urlInput.value.trim()) : '');
+        const data = await apiGet('getProviderModels', query);
         state.providers.models[id] = (data && data.models) || [];
     } catch (err) {
         state.providers.error = err.message;
@@ -885,6 +949,10 @@ async function deleteProviderCard(id) {
         await apiPost('deleteProvider', { id });
         const pdata = await apiGet('getProviders');
         state.providers.list = (pdata && pdata.providers) || [];
+        delete state.providers.models[id];
+        if (state.selectedProvider === id) {
+            state.selectedProvider = state.providers.list.length ? state.providers.list[0].id : null;
+        }
     } catch (err) {
         state.providers.error = err.message;
     }
@@ -892,12 +960,28 @@ async function deleteProviderCard(id) {
 }
 
 async function addCustomProvider() {
-    const name = prompt('Provider name:');
-    if (!name) return;
+    const nameInput = prompt('OpenAI Compatible provider name:', 'OpenAI Compatible');
+    if (nameInput === null) return;
+    const urlInput = prompt('Base URL (e.g. http://localhost:1234/v1 for LM Studio, http://192.168.1.50:8080/v1 for llama.cpp):', 'http://localhost:1234/v1');
+    if (urlInput === null) return;
     try {
-        const data = await apiPost('saveProvider', { name, baseUrl: 'https://', enabled: true });
+        const data = await apiPost('saveProvider', { name: nameInput.trim() || 'OpenAI Compatible', baseUrl: urlInput.trim(), enabled: true });
         const pdata = await apiGet('getProviders');
         state.providers.list = (pdata && pdata.providers) || [];
+        state.providers.error = null;
+        state.providers.notice = STRINGS.openaiCompatibleAdded;
+        const created = (data && data.provider) || null;
+        if (created) {
+            state.selectedProvider = created.id;
+            if (!state.providerForms[created.id]) {
+                state.providerForms[created.id] = { apiKey: '', showKey: false, keyStatus: created.hasApiKey ? 'ok' : 'unchecked' };
+            }
+            state.providers.models[created.id] = [];
+            try {
+                const md = await apiGet('getProviderModels', 'provider=' + encodeURIComponent(created.id));
+                state.providers.models[created.id] = (md && md.models) || [];
+            } catch (e) { /* server may be offline - the user can fill in the settings and retry */ }
+        }
     } catch (err) {
         state.providers.error = err.message;
     }
@@ -2069,6 +2153,23 @@ function buildSettingsHtml() {
             `</div>` +
             `<p class="form-hint">${escapeHtml(STRINGS.workspaceHint)}</p>` +
             `</section>`;
+        const ollamaTest = form.ollamaTest;
+        const ollamaHtml =
+            `<section class="panel">` +
+            `<h2>${escapeHtml(STRINGS.settingsOllama)}</h2>` +
+            `<label class="form-field" for="ollama-host"><span>${escapeHtml(STRINGS.ollamaHostLabel)}</span>` +
+            `<input id="ollama-host" type="text" value="${escapeHtml(data.ollamaHost || '')}" spellcheck="false" placeholder="http://127.0.0.1:11434"></label>` +
+            `<p class="form-hint">${escapeHtml(STRINGS.ollamaHostHint)}</p>` +
+            `<div class="panel-actions">` +
+            `<button type="button" class="btn btn-primary" data-action="saveOllama"${form.savingOllama ? ' disabled' : ''}>` +
+            `${escapeHtml(STRINGS.ollamaSave)}</button>` +
+            `<button type="button" class="btn" data-action="testOllama"${ollamaTest && ollamaTest.running ? ' disabled' : ''}>` +
+            `${escapeHtml(ollamaTest && ollamaTest.running ? STRINGS.testing : STRINGS.testConnection)}</button>` +
+            `</div>` +
+            (ollamaTest && !ollamaTest.running
+                ? `<div class="${ollamaTest.ok ? 'status-ok' : 'status-err'}" role="status">${ollamaTest.ok ? '✔' : '✖'} ${escapeHtml(ollamaTest.message)}</div>`
+                : '') +
+            `</section>`;
         const email = data.email || {};
         const passwordField = email.hasPassword
             ? `<input id="email-password" type="password" placeholder="${escapeHtml(STRINGS.emailPasswordSavedPlaceholder)}" autocomplete="new-password">`
@@ -2104,7 +2205,7 @@ function buildSettingsHtml() {
         let banners = '';
         if (form.error) banners += `<div class="error-banner" role="alert">${escapeHtml(`${STRINGS.errorBannerPrefix}${form.error}`)}</div>`;
         if (form.notice) banners += `<div class="notice-banner" role="status">${escapeHtml(form.notice)}</div>`;
-        inner += banners + workspaceHtml + gmailHtml + buildMemorySettingsHtml();
+        inner += banners + workspaceHtml + ollamaHtml + gmailHtml + buildMemorySettingsHtml();
     } else if (state.settingsTab === 'ai') {
         inner += buildAiTabHtml();
     } else if (state.settingsTab === 'profile') {
@@ -2142,18 +2243,22 @@ function buildAiTabHtml() {
     const saving = !!ps.saving[selected.id];
     const meta = { anthropic: 'https://console.anthropic.com/settings/keys', openai: 'https://platform.openai.com/api-keys', google: 'https://aistudio.google.com/app/apikey', mistral: 'https://console.mistral.ai/api-keys', groq: 'https://console.groq.com/keys', deepseek: 'https://platform.deepseek.com/api_keys', openrouter: 'https://openrouter.ai/keys', opencode: 'https://opencode.ai/settings/keys' };
     const keyUrl = meta[selected.type] || '';
-    const typeBadge = selected.type === 'ollama' ? 'local' : (selected.type === 'openrouter' ? 'aggregator' : 'cloud');
+    const typeBadge = selected.type === 'ollama' ? 'local' : (selected.type === 'custom' ? 'openai-compatible' : (selected.type === 'openrouter' ? 'aggregator' : 'cloud'));
     // grid
     let html = `<div class="provider-grid" style="display:grid;grid-template-columns:repeat(4,1fr);gap:0.75rem;margin-bottom:1rem;">`;
     for (const p of list) {
         const sel = p.id === selected.id;
-        const badge = p.type === 'ollama' ? 'local' : (p.type === 'openrouter' ? 'aggregator' : 'cloud');
+        const badge = p.type === 'ollama' ? 'local' : (p.type === 'custom' ? 'openai-compatible' : (p.type === 'openrouter' ? 'aggregator' : 'cloud'));
         html += `<button type="button" data-action="selectProvider" data-id="${escapeHtml(p.id)}" style="text-align:left;padding:0.75rem;border:2px solid ${sel ? 'var(--accent,#f97316)' : 'var(--border,#ccc)'};background:${sel ? 'rgba(249,115,22,0.08)' : 'transparent'};cursor:pointer;">` +
             `<div style="font-weight:600;">${escapeHtml(p.name)}</div>` +
             `<span style="font-size:0.75rem;padding:0.1rem 0.4rem;background:#eee;">${escapeHtml(badge)}</span>` +
             (p.type === 'ollama' ? ` <span style="display:inline-block;width:8px;height:8px;background:${p.enabled ? 'green' : 'gray'};margin-left:4px;"></span>` : '') +
             `</button>`;
     }
+    html += `<button type="button" data-action="addCustomProvider" style="text-align:left;padding:0.75rem;border:2px dashed var(--border,#ccc);background:transparent;cursor:pointer;">` +
+        `<div style="font-weight:600;">${escapeHtml(STRINGS.openaiCompatibleAdd)}</div>` +
+        `<span style="font-size:0.75rem;padding:0.1rem 0.4rem;background:#eee;">add server</span>` +
+        `</button>`;
     html += `</div>`;
     // form
     html += `<div style="max-width:40rem;">`;
@@ -2176,12 +2281,15 @@ function buildAiTabHtml() {
             `<button type="button" class="btn" data-action="testProvider" data-id="${escapeHtml(selected.id)}"${testing ? ' disabled' : ''}>${testing ? 'Testing…' : 'Test connection'}</button>` +
             `</div>`;
     }
-    // Advanced base URL for non-ollama
+    // Advanced base URL for non-ollama (shown directly for OpenAI-compatible custom servers)
     if (!isOllama) {
-        html += `<details style="margin-bottom:0.75rem;"><summary>Advanced</summary>` +
-            `<label style="display:block;font-weight:500;margin:0.5rem 0 0.25rem;">Base URL</label>` +
-            `<input id="prov-url-${escapeHtml(selected.id)}" type="text" value="${escapeHtml(selected.baseUrl || 'https://openrouter.ai/api/v1')}" style="width:100%;padding:0.5rem;">` +
-            `</details>`;
+        const isCustom = selected.type === 'custom';
+        const urlInput = `<label style="display:block;font-weight:500;margin:0.5rem 0 0.25rem;">Base URL</label>` +
+            `<input id="prov-url-${escapeHtml(selected.id)}" type="text" value="${escapeHtml(selected.baseUrl || (isCustom ? '' : 'https://openrouter.ai/api/v1'))}" placeholder="http://localhost:1234/v1" style="width:100%;padding:0.5rem;">` +
+            (isCustom ? `<p class="form-hint">${escapeHtml(STRINGS.openaiCompatibleHint)}</p>` : '');
+        html += isCustom
+            ? `<div style="margin-bottom:0.75rem;">${urlInput}</div>`
+            : `<details style="margin-bottom:0.75rem;"><summary>Advanced</summary>${urlInput}</details>`;
     }
     // Model select
     const modelOptions = models.map((m) => {
@@ -2201,6 +2309,7 @@ function buildAiTabHtml() {
     // save
     html += `<div class="panel-actions" style="margin-top:1rem;">` +
         `<button type="button" class="btn btn-primary" data-action="saveProvider" data-id="${escapeHtml(selected.id)}"${saving ? ' disabled' : ''}>Save</button>` +
+        (!selected.builtIn ? `<button type="button" class="btn" data-action="deleteProvider" data-id="${escapeHtml(selected.id)}">Delete provider</button>` : '') +
         `</div>`;
     html += `</div>`;
     // version
@@ -3344,6 +3453,10 @@ function onRootClick(event) {
             loadSettings();
         } else if (action === 'saveWorkspace') {
             submitWorkspace();
+        } else if (action === 'saveOllama') {
+            submitOllamaSettings();
+        } else if (action === 'testOllama') {
+            testOllamaConnection();
         } else if (action === 'saveEmail') {
             submitEmailSettings();
         } else if (action === 'testConnection') {

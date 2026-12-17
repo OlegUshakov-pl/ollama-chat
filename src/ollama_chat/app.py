@@ -49,6 +49,27 @@ from .tasks import (
 # The Ollama-host name patterns for which an insecure http:// base URL is allowed
 _RE_HTTP_HOST_LOCAL = re.compile(r'^(localhost|127\.0\.0\.1|\[::1\]|::1)(:\d+)?$', re.IGNORECASE)
 
+
+# The effective local Ollama server base URL: the Ollama provider's saved baseUrl (set on the
+# Settings page, General or AI tab), else the OLLAMA_HOST environment variable, else the default.
+# Used by every direct Ollama call that is not already carrying a provider's baseUrl (the models
+# page, model download/delete) so a remote Ollama host works everywhere, not only in chats.
+def _ollama_host(config):
+    provider = provider_config(config or {}, DEFAULT_PROVIDER_ID) or {}
+    return (provider.get('baseUrl') or os.getenv('OLLAMA_HOST') or 'http://127.0.0.1:11434').rstrip('/')
+
+
+# Validate an http/https base URL typed on the settings page, returning it without a trailing
+# slash. Raises ActionError with the given error name otherwise.
+def _validate_base_url(base_url, error_name='BadProvider'):
+    parsed_url = urllib.parse.urlparse(base_url)
+    if parsed_url.scheme not in ('http', 'https') or not parsed_url.netloc:
+        raise chisel.ActionError( \
+            error_name, \
+            f'Invalid base URL "{base_url}" - it must be an http or https URL' \
+        )
+    return base_url.rstrip('/')
+
 # The number of seconds a provider's cached model list is served before it is fetched again
 PROVIDER_MODELS_TTL = 300.0
 
@@ -220,7 +241,9 @@ class DownloadManager():
     def download_thread_fn(manager, pool_manager):
         error = None
         try:
-            for progress in ollama_pull(pool_manager, manager.model):
+            with manager.app.config() as config:
+                base_url = _ollama_host(config)
+            for progress in ollama_pull(pool_manager, manager.model, base_url):
                 # Stopped?
                 if manager.stop:
                     break
@@ -317,7 +340,8 @@ def get_settings(ctx, unused_req):
         response = {
             'workspace': workspace,
             'email': get_email_settings(workspace),
-            'memory': memory_settings(config)
+            'memory': memory_settings(config),
+            'ollamaHost': _ollama_host(config)
         }
         if 'model' in config:
             response['model'] = config['model']
@@ -1032,8 +1056,10 @@ def regenerate_conversation_exchange(ctx, req):
 
 @chisel.action(name='getModels', types=OLLAMA_CHAT_TYPES)
 def get_models(ctx, unused_req):
-    # Get the Ollama models
-    models = ollama_list(ctx.app.pool_manager)
+    # Get the Ollama models from the configured (possibly remote) Ollama server
+    with ctx.app.config() as config:
+        base_url = _ollama_host(config)
+    models = ollama_list(ctx.app.pool_manager, base_url)
 
     # Create the models response
     response_models = [
@@ -1114,7 +1140,9 @@ def stop_model_download(ctx, req):
 
 @chisel.action(name='deleteModel', types=OLLAMA_CHAT_TYPES)
 def delete_model(ctx, req):
-    ollama_delete(ctx.app.pool_manager, req['model'])
+    with ctx.app.config() as config:
+        base_url = _ollama_host(config)
+    ollama_delete(ctx.app.pool_manager, req['model'], base_url)
 
 
 # Seed the built-in providers into the config, adding any missing built-in providers (e.g.
@@ -1286,23 +1314,32 @@ def delete_provider(ctx, req):
         ctx.app.provider_models.pop(req['id'], None)
 
 
-# Check a provider's connection and API key
+# Check a provider's connection and API key. An optional "baseUrl" in the request is tested
+# instead of the saved one without saving it, so the settings page can test a typed-but-unsaved URL.
 @chisel.action(name='testProvider', types=OLLAMA_CHAT_TYPES)
 def test_provider(ctx, req):
     with ctx.app.config() as config:
         provider = provider_config(config, req['id'])
     if provider is None:
         raise chisel.ActionError('UnknownProvider', f'No provider "{req["id"]}"')
+    if req.get('baseUrl'):
+        provider = {**provider, 'baseUrl': _validate_base_url(req['baseUrl'].strip(), error_name='TestFailed')}
     try:
         message = create_provider(provider['id'], ctx.app.pool_manager, provider, crypto=ctx.app.crypto).test_connection()
     except ProviderError as exc:
         raise chisel.ActionError('TestFailed', exc.message) from None
     except Exception as exc:
-        raise chisel.ActionError('TestFailed', f'Connection failed: {exc}') from None
+        hint = ''
+        if provider.get('type') == 'ollama':
+            hint = \
+                ' - check that Ollama is running at this address; on a remote machine it must listen ' \
+                'on the network (OLLAMA_HOST=0.0.0.0:11434), not only on localhost'
+        raise chisel.ActionError('TestFailed', f'Connection failed: {exc}{hint}') from None
     return {'message': message}
 
 
-# Get a provider's available models, cached for a few minutes unless "refresh" is set
+# Get a provider's available models, cached for a few minutes unless "refresh" is set. An
+# optional "baseUrl" fetches from that URL instead of the saved one (not saved, cache bypassed).
 @chisel.action(name='getProviderModels', types=OLLAMA_CHAT_TYPES)
 def get_provider_models(ctx, req):
     provider_id = req['provider']
@@ -1311,13 +1348,18 @@ def get_provider_models(ctx, req):
     if provider is None:
         raise chisel.ActionError('UnknownProvider', f'No provider "{provider_id}"')
 
+    override_url = req.get('baseUrl') or ''
+    if override_url:
+        provider = {**provider, 'baseUrl': _validate_base_url(override_url.strip(), error_name='TestFailed')}
+
     fetched_at, models = ctx.app.provider_models.get(provider_id, (None, None))
-    if models is None or req.get('refresh') or time.time() - fetched_at > PROVIDER_MODELS_TTL:
+    if override_url or models is None or req.get('refresh') or time.time() - fetched_at > PROVIDER_MODELS_TTL:
         try:
             models = create_provider(provider_id, ctx.app.pool_manager, provider, crypto=ctx.app.crypto).list_models()
         except Exception as exc:
             raise chisel.ActionError('TestFailed', f'Failed to fetch the model list: {exc}') from None
-        ctx.app.provider_models[provider_id] = (time.time(), models)
+        if not override_url:
+            ctx.app.provider_models[provider_id] = (time.time(), models)
     return {'models': models}
 
 

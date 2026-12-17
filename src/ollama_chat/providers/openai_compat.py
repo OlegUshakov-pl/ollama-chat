@@ -132,7 +132,7 @@ class OpenAICompatProvider(HTTPProvider):
 
     # A provider API URL - the OpenAI-compatible endpoints live under a versioned base path
     def _api_url(self, path):
-        if self.config.get('type') == 'openai' \
+        if self.config.get('type') in ('openai', 'custom') \
                 and not (provider_base_url(self.config) or '').rstrip('/').endswith('/v1'):
             # Tolerate a base URL saved without its version path
             path = f'v1/{path}'
